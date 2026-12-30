@@ -22,6 +22,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -41,7 +42,7 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import (
     split_decodes_prefills_and_extends,
 )
-from vllm.v1.attention.ops import rocm_gqa_verify
+from vllm.v1.attention.ops import rocm_gqa_verify, rocm_pa_verify
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -81,6 +82,21 @@ def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bo
     from vllm.platforms.rocm import on_gfx950
 
     return on_gfx950()
+
+
+def _uses_asm_verify(vllm_config: VllmConfig | None) -> bool:
+    """Whether the model runs speculative-decode verify on the ASM kernels of
+    `vllm.v1.attention.ops.rocm_pa_verify`, which need the head-major KV cache: the
+    config supports them, and so does every ROCM_AITER_FA layer of the built model,
+    none of them a drafter layer."""
+    if vllm_config is None or not rocm_pa_verify.supports_config(vllm_config):
+        return False
+    supported = [
+        not layer.is_draft_layer and rocm_pa_verify.supports_layer(layer.impl)
+        for layer in get_layers_from_vllm_config(vllm_config, Attention).values()
+        if isinstance(layer.impl, AiterFlashAttentionImpl)
+    ]
+    return bool(supported) and all(supported)
 
 
 if current_platform.is_rocm():
@@ -196,6 +212,31 @@ if current_platform.is_rocm():
             tl.store(key_ptr_offset + col_offsets, k_reg)
             tl.store(value_ptr_offset + col_offsets, v_reg)
 
+        elif CACHE_FORMAT == "HEAD_MAJOR":
+            # for kv cache layout as (byte order in rocm_pa_verify)
+            # K: [num_blocks, num_head, page_size * head_dim]
+            # V: [num_blocks, num_head, page_size * head_dim]
+            k_off, v_off = rocm_pa_verify.kv_offsets(slot_id, col_offsets)
+            k_reg = tl.load(
+                key_cache_ptr
+                + block_id * k_cache_stride0
+                + head_id * k_cache_stride1
+                + k_off
+            )
+            v_reg = tl.load(
+                value_cache_ptr
+                + block_id * v_cache_stride0
+                + head_id * v_cache_stride1
+                + v_off
+            )
+            if DEQUANT:
+                k_scale = tl.load(k_scale_ptr)
+                v_scale = tl.load(v_scale_ptr)
+                k_reg = k_reg.to(tl.float32) * k_scale
+                v_reg = v_reg.to(tl.float32) * v_scale
+            tl.store(key_ptr_offset + col_offsets, k_reg)
+            tl.store(value_ptr_offset + col_offsets, v_reg)
+
     def cp_mha_gather_cache(
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
@@ -211,20 +252,23 @@ if current_platform.is_rocm():
         kv_cache_layout: str,
         total_tokens: int,
     ):
-        assert kv_cache_layout in ["NHD", "SHUFFLE"], (
-            "kv_cache_layout only supports NHD, SHUFFLE"
+        assert kv_cache_layout in ["NHD", "SHUFFLE", "HEAD_MAJOR"], (
+            "kv_cache_layout only supports NHD, SHUFFLE, HEAD_MAJOR"
         )
         head_dim = key.shape[2]
         x = 16 // key_cache.element_size()
         # assert dequant is True, "Currently, we only support "\
         # "gather cache with dequant"
-        # For k cache layout: [num_blocks, page_size, num_heads, head_dim]
-        assert head_dim == key_cache.shape[3], (
-            "We assume your kv cache layout is [num_blocks, "
-            "page_size, num_heads, head_dim], but got otherwise"
-        )
-        page_size = key_cache.shape[1]
-        num_heads = key_cache.shape[2]
+        if kv_cache_layout == "HEAD_MAJOR":
+            page_size, num_heads = rocm_pa_verify.PAGE, key_cache.shape[1]
+        else:
+            # For k cache layout: [num_blocks, page_size, num_heads, head_dim]
+            assert head_dim == key_cache.shape[3], (
+                "We assume your kv cache layout is [num_blocks, "
+                "page_size, num_heads, head_dim], but got otherwise"
+            )
+            page_size = key_cache.shape[1]
+            num_heads = key_cache.shape[2]
 
         # Pass actual tensor strides so the kernel works correctly
         # even when the cache is non-contiguous (e.g, for hybrid model)
@@ -367,6 +411,10 @@ class AiterFlashAttentionDecodeMetadata:
     swa_max_seq_len: int = 0
     # Speculative-decode verify: the full-attention layers' work map for this step.
     verify_map: tuple[torch.Tensor, torch.Tensor] | None = None
+    # Verify of a uniform q_len-8 batch on the ASM kernels: full-attention
+    # metadata, sliding-window kv_indptr rows.
+    asm_meta: object | None = None
+    asm_rows: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -695,6 +743,10 @@ class AiterFlashAttentionMetadataBuilder(
         # the chunked-context metadata is never read, so build() skips it.
         self.all_layers_sliding_window = bool(windowed) and all(windowed)
 
+        # ASM verify state, made at the first decode build (outside graph capture).
+        self._asm_meta: object | None = None
+        self._asm_rows: torch.Tensor | None = None
+
         # Persistent so full CUDA graphs keep reading the same storage. Layers on
         # the `rocm_gqa_verify` kernels apply the window themselves.
         self._swa_block_table: torch.Tensor | None = None
@@ -793,6 +845,30 @@ class AiterFlashAttentionMetadataBuilder(
             min(max_seq_len, window + self.block_size - 1),
         )
 
+    def _prepare_asm_verify(
+        self,
+        md: AiterFlashAttentionDecodeMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_decodes: int,
+    ) -> None:
+        """ASM verify state for a uniform q_len-8 decode batch."""
+        if self._asm_rows is None:
+            # The persistent block table: its row stride is fixed.
+            row_stride = common_attn_metadata.block_table_tensor.stride(0)
+            max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
+            self._asm_rows = row_stride * torch.arange(
+                max_num_seqs + 1, dtype=torch.int32, device=self.device
+            )
+            if not self.all_layers_sliding_window:
+                self._asm_meta = rocm_pa_verify.make_metadata(
+                    max_num_seqs, row_stride, self.num_heads_kv, self.device
+                )
+        if self._asm_meta is not None:
+            rocm_pa_verify.update_metadata(
+                self._asm_meta, common_attn_metadata.seq_lens[:num_decodes]
+            )
+        md.asm_rows, md.asm_meta = self._asm_rows, self._asm_meta
+
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ):
@@ -863,6 +939,16 @@ class AiterFlashAttentionMetadataBuilder(
             num_extends += num_prefills
             num_extend_tokens += num_prefill_tokens
             num_prefills = 0
+        # 256-token blocks mean the ASM kernels, which take uniform q_len-8
+        # decode batches only; the extend path computes any other.
+        decodes_as_extends = (
+            self.block_size == rocm_pa_verify.PAGE
+            and num_decode_tokens != rocm_pa_verify.VERIFY_Q_LEN * num_decodes
+        )
+        if decodes_as_extends:
+            num_extends += num_decodes
+            num_extend_tokens += num_decode_tokens
+            num_decodes = num_decode_tokens = 0
 
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
 
@@ -873,6 +959,11 @@ class AiterFlashAttentionMetadataBuilder(
             if num_prefills > 0 or num_extends > 0
             else None
         )
+        if decodes_as_extends:
+            # The bound can overshoot on these rows; the extend path needs the
+            # exact lengths.
+            with gpu_sync_allowed():
+                seq_lens = common_attn_metadata.seq_lens.cpu()
 
         query_lens_cpu = query_start_loc_cpu[1:] - query_start_loc_cpu[:-1]
 
@@ -926,6 +1017,10 @@ class AiterFlashAttentionMetadataBuilder(
                 swa_max_seq_len=swa_max_seq_len,
                 verify_map=verify_map,
             )
+            if self.block_size == rocm_pa_verify.PAGE:
+                self._prepare_asm_verify(
+                    decode_metadata, common_attn_metadata, num_decodes
+                )
 
         prefill_metadata = None
         if num_prefills > 0:
@@ -1113,6 +1208,8 @@ class AiterFlashAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
+        if _uses_asm_verify(get_current_vllm_config_or_none()):
+            return [rocm_pa_verify.PAGE]  # ASM kernels: one head-major page per block
         return [16, 32]
 
     @classmethod
@@ -1357,7 +1454,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             token_to_batch=swa_token_to_batch,
             seq_starts=swa_seq_starts,
             dequant=is_quantized_kv_cache(self.kv_cache_dtype),
-            kv_cache_layout="NHD",
+            kv_cache_layout="HEAD_MAJOR" if key_cache.dim() == 3 else "NHD",
             total_tokens=swa_total_tokens,
         )
 
@@ -1487,7 +1584,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 token_to_batch=token_to_batch[chunk_idx],
                 seq_starts=chunk_starts[chunk_idx],
                 dequant=is_quantized_kv_cache(self.kv_cache_dtype),
-                kv_cache_layout="SHUFFLE"
+                kv_cache_layout="HEAD_MAJOR"
+                if key_cache.dim() == 3
+                else "SHUFFLE"
                 if rocm_aiter_ops.is_shuffle_kv_cache_enabled()
                 else "NHD",
                 total_tokens=total_token_per_batch[chunk_idx],
@@ -1529,6 +1628,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 chunked_output = tmp_output
                 chunked_lse = tmp_lse
 
+        if chunked_output is None:  # no extend has context
+            output.copy_(out)
+            return
         merge_attn_states(
             output=output,
             prefix_output=chunked_output,
@@ -1630,7 +1732,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 token_to_batch=shared.token_to_batch,
                 seq_starts=shared.seq_starts,
                 dequant=is_quantized_kv_cache(self.kv_cache_dtype),
-                kv_cache_layout="SHUFFLE"
+                kv_cache_layout="HEAD_MAJOR"
+                if key_cache.dim() == 3
+                else "SHUFFLE"
                 if rocm_aiter_ops.is_shuffle_kv_cache_enabled()
                 else "NHD",
                 total_tokens=num_actual_tokens - num_decode_tokens,
@@ -1734,6 +1838,21 @@ class AiterFlashAttentionImpl(AttentionImpl):
         if num_decodes > 0:
             assert attn_metadata.decode_metadata is not None
             decode_max_query_len = attn_metadata.decode_metadata.max_query_len
+
+            if kv_cache.shape[2] == rocm_pa_verify.PAGE:
+                rocm_pa_verify.decode(
+                    query,
+                    key_cache,
+                    value_cache,
+                    output,
+                    attn_metadata,
+                    num_decodes,
+                    num_decode_tokens,
+                    self.scale,
+                    self.sliding_window[0],
+                    layer,
+                )
+                return output
 
             if (
                 self._fast_verify
@@ -2029,7 +2148,13 @@ class AiterFlashAttentionImpl(AttentionImpl):
             and cache[1] == kv_cache.data_ptr()
         ):
             return cache[3] if use_typed else cache[2]
-        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+        if kv_cache.shape[2] == rocm_pa_verify.PAGE:
+            # The ASM kernels need head-major pages: (B, H, N, 2*hs) -> one 3-D
+            # (B, H, N*hs) page per side.
+            key_cache, value_cache = rocm_pa_verify.kv_view(
+                kv_cache, self.num_kv_heads
+            ).unbind(1)
+        elif rocm_aiter_ops.is_shuffle_kv_cache_enabled():
             # (B, 2, N, H*hs) -> one (B, N, H, hs) per side, which is what the
             # shuffle read/write kernels reinterpret in place. The heads are
             # folded into the content dim by customize_spec.
@@ -2069,7 +2194,17 @@ class AiterFlashAttentionImpl(AttentionImpl):
         # key[:num_actual_tokens] and value[:num_actual_tokens] because
         # the reshape_and_cache_flash op uses the slot_mapping's shape
         # to determine the number of actual tokens.
-        if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
+        if kv_cache.shape[2] == rocm_pa_verify.PAGE:
+            rocm_pa_verify.write_kv(
+                key,
+                value,
+                key_cache,
+                value_cache,
+                slot_mapping,
+                layer._k_scale,
+                layer._v_scale,
+            )
+        elif rocm_aiter_ops.is_shuffle_kv_cache_enabled():
             k_scale = layer._k_scale
             v_scale = layer._v_scale
             assert k_scale is not None and v_scale is not None, (
@@ -2103,10 +2238,15 @@ class AiterFlashAttentionImpl(AttentionImpl):
         return (
             rocm_aiter_ops.is_enabled()
             and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+            # The ASM kernels need head-major pages; the fused kernels write the
+            # default layout.
+            and not _uses_asm_verify(get_current_vllm_config_or_none())
         )
 
     def fused_qk_norm_rope_kvcache_supported(self):
-        return rocm_aiter_ops.is_enabled()
+        return rocm_aiter_ops.is_enabled() and not _uses_asm_verify(
+            get_current_vllm_config_or_none()
+        )
 
     def do_qk_norm_rope_kvcache_update(
         self,

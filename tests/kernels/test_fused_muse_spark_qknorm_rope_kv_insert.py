@@ -393,6 +393,7 @@ def test_rocm_aiter_fa_takes_the_fused_kv_insert(monkeypatch):
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm compile boundary")
 def test_rocm_compiled_caller_keeps_the_kv_insert(monkeypatch):
     from vllm.models.muse_spark.amd import model as amd_model
+    from vllm.models.muse_spark.amd.ops import fused_qk_norm_rope_kv as amd_ops
 
     kv_cache = torch.zeros(4, 1, 16, 128, device="cuda", dtype=torch.bfloat16)
     attn_layer = SimpleNamespace(
@@ -402,11 +403,12 @@ def test_rocm_compiled_caller_keeps_the_kv_insert(monkeypatch):
     slot_mapping: list[torch.Tensor | None] = [None]
     inserted: list[bool] = []
 
-    monkeypatch.setattr(
-        fused_ops,
-        "get_attention_context",
-        lambda layer_name: (None, attn_layer, kv_cache, slot_mapping[0]),
-    )
+    for module in (fused_ops, amd_ops):
+        monkeypatch.setattr(
+            module,
+            "get_attention_context",
+            lambda layer_name: (None, attn_layer, kv_cache, slot_mapping[0]),
+        )
     monkeypatch.setattr(
         fused_ops.ops,
         "fused_muse_spark_qknorm_rope_kv_insert",

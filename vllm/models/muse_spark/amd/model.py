@@ -857,7 +857,7 @@ class MuseSparkAttention(nn.Module):
             assert not self.shares_rotary_emb or (
                 cos_sin_cache is not None and cos_sin_cache.dtype == torch.float32
             ), "the shared target RoPE cache must stay fp32"
-            rocm_fused_qk_norm_rope_kv_insert(
+            q_fp8 = rocm_fused_qk_norm_rope_kv_insert(
                 qkv,
                 positions,
                 cos_sin_cache,
@@ -876,7 +876,7 @@ class MuseSparkAttention(nn.Module):
         )
         og = qkv[:, qkv_size:] if self.use_o_gate and qkv.shape[1] > qkv_size else None
         if self.fused_qk_norm_rope_kv_insert:
-            return q, k, v, og
+            return q if q_fp8 is None else q_fp8, k, v, og
 
         if self.qk_norm is not None:
             q = self.qk_norm(
@@ -913,7 +913,7 @@ class MuseSparkAttention(nn.Module):
 
         # Withhold k/v so the attention layer does not rewrite the KV cache.
         if self.fused_qk_norm_rope_kv_insert:
-            attn_output = self.attn(q, None, None)
+            attn_output = self.attn(q, None, None, output_dtype=qkv.dtype)
         else:
             attn_output = self.attn(q, k, v)
         return self.back(attn_output, og, shard)
