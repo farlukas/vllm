@@ -760,7 +760,14 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
                 f"{tuple(output.shape)}, expected {expected_output_shape}."
             )
 
-        expanded_hidden_states = take_expanded(hidden_states, top_k)
+        from .ulysses_sp import take_prequant
+
+        # One pre-quantized MXFP4 row per token (local AgentX patch 0007:
+        # `MuseSparkMoE._moe_front`), or None; GEMM1 then reads row `route // top_k`.
+        prequant = take_prequant(hidden_states)
+        expanded_hidden_states = (
+            hidden_states if prequant else take_expanded(hidden_states, top_k)
+        )
         if expanded_hidden_states is None:
             expanded_hidden_states = (
                 hidden_states[:, None, :]
@@ -795,6 +802,8 @@ class MuseSparkAiterW4A4Experts(MuseSparkAiterMxfp4Experts):
             unpadded_K_w1=moe_config.hidden_dim_unpadded,
             unpadded_N_w2=moe_config.hidden_dim_unpadded,
             unpadded_K_w2=moe_config.intermediate_size_per_partition_unpadded,
+            x_mxfp4=prequant,
+            gemm1_n_expts_act=top_k if prequant else None,
         )
         self._park_route_output(route_output.view_as(output))
 

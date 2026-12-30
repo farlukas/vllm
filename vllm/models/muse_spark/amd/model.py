@@ -4,6 +4,7 @@
 
 import functools
 import math
+import os
 from collections.abc import Iterable
 
 import torch
@@ -87,9 +88,11 @@ from .muse_moe_runner import (
     MuseMoERunner,
     MuseSparkAiterMxfp4Experts,
     MuseSparkAiterRouteExperts,
+    MuseSparkAiterW4A4Experts,
     MuseSparkRoutedExperts,
     token_sharded_moe_output,
 )
+from .ops.decode_moe import decode_moe_prep, supports_decode_moe_prep
 from .ops.fused_norm_expand import fused_rmsnorm_expand
 from .ops.fused_qk_norm_rope_kv import rocm_fused_qk_norm_rope_kv_insert
 from .ops.router_bf16x3 import (
@@ -102,6 +105,9 @@ logger = init_logger(__name__)
 
 # Below this the fp32 Triton router GEMM is at least as fast in serving.
 _ROUTER_BF16X3_MIN_TOKENS = 16
+
+# Largest MoE call (tokens) that takes the two-launch MoE front.
+_MOE_FRONT_MAX_TOKENS = 256
 
 
 def _supports_router_bf16x3_device() -> bool:
@@ -420,6 +426,7 @@ class MuseSparkMoE(nn.Module):
             reduce_results=not self.defer_reduce,
         )
         self.decode_moe = MuseSparkDecodeMoE.create(self)
+        self._moe_front_weight: torch.Tensor | None = None
 
     def _load_router_weight(
         self, param: nn.Parameter, loaded_weight: torch.Tensor
@@ -428,7 +435,9 @@ class MuseSparkMoE(nn.Module):
         self._router_multiplier_folded = False
 
     def fold_router_output_multiplier(self) -> None:
-        """Fold the router output multiplier and split the bf16x3 planes."""
+        """Fold the router output multiplier, split the bf16x3 planes and pack the
+        MoE front weight `[pooler; router bf16x3 terms]` (the pooler weight becomes
+        a view of it)."""
         if (
             not self._router_multiplier_folded
             and self.router_output_multiplier is not None
@@ -448,6 +457,35 @@ class MuseSparkMoE(nn.Module):
                 self._router_planes = planes
             else:
                 self._router_planes.copy_(planes)
+        if self._moe_front_enabled:
+            assert self.pooler is not None
+            pooler = self.pooler.weight
+            terms = split_fp32_to_bf16x3(weight).flatten(0, 1)
+            packed = torch.cat([pooler.data, terms])
+            if self._moe_front_weight is None:
+                self._moe_front_weight = packed
+            else:
+                self._moe_front_weight.copy_(packed)
+            pooler.data = self._moe_front_weight[: pooler.shape[0]]
+            logger.info_once("Patch 0007: Muse Spark MoE front in two launches.")
+
+    @functools.cached_property
+    def _moe_front_enabled(self) -> bool:
+        """Local AgentX patch 0007 switch (AGX_GFX1250_MOE_FRONT=1): MoE calls of up
+        to `_MOE_FRONT_MAX_TOKENS` tokens take `_moe_front`."""
+        return (
+            os.environ.get("AGX_GFX1250_MOE_FRONT") == "1"
+            and self._experts_take_expanded_input
+            and issubclass(
+                self.experts.routed_experts.quant_method.experts_cls,
+                MuseSparkAiterW4A4Experts,
+            )
+            and self.pooler is not None
+            and self.pooler.weight.dtype == torch.bfloat16
+            and supports_decode_moe_prep(
+                self.num_experts, self.top_k, mxfp4_width=self.pooler.weight.shape[0]
+            )
+        )
 
     def _router_logits(
         self, hidden_states: torch.Tensor, reduce_splits: bool = True
@@ -558,6 +596,42 @@ class MuseSparkMoE(nn.Module):
         )
         return placeholder
 
+    def _moe_front(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The router, the pooler, the routing, the pre-expert norm and the MXFP4
+        quant in two launches: one GEMM over `[pooler; router bf16x3 terms]`, then
+        `decode_moe_prep` on its FP32 output. The router takes the routes and the
+        experts the MXFP4 rows, attached to the normed rows. Returns the stand-in
+        router logits and the normed rows."""
+        from aiter.ops.triton.gemm_a16w16 import gemm_a16w16
+
+        norm, router = self.pre_expert_norm, self.moe_router
+        assert norm is not None and self._moe_front_weight is not None
+        num_tokens, width = hidden_states.shape[0], norm.hidden_size
+        y = gemm_a16w16(hidden_states, self._moe_front_weight, dtype=torch.float32)
+        x_q = y.new_empty((num_tokens, width // 2), dtype=torch.uint8)
+        x_scale = y.new_empty((num_tokens, width // 32), dtype=torch.uint8)
+        weights, ids, normed = decode_moe_prep(
+            y[:, width:].unflatten(1, (-1, self.num_experts)).transpose(0, 1),
+            router.expert_bias,
+            router.top_k,
+            router.route_scale,
+            router.router_output_multiplier,
+            router.router_score_division_eps,
+            y[:, :width],
+            norm.weight if norm.has_weight else None,
+            norm.variance_epsilon,
+            norm.fused_gain_center,
+            norm.applies_weight_before_norm and norm.has_weight,
+            out_dtype=hidden_states.dtype,
+            mxfp4_out=(x_q, x_scale),
+        )
+        router.set_precomputed_routes(weights, ids)
+        usp.attach_prequant(normed, x_q, x_scale)
+        logits = self.expert_bias.new_empty(()).expand(num_tokens, self.num_experts)
+        return logits, normed
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -577,9 +651,15 @@ class MuseSparkMoE(nn.Module):
 
         if shard is not None:
             router_logits = self._gather_routes(hidden_states, shard)
+            hidden_states = self._pool(hidden_states, shard, fp8_act)
+        elif (
+            self._moe_front_weight is not None
+            and 0 < hidden_states.shape[0] <= _MOE_FRONT_MAX_TOKENS
+        ):
+            router_logits, hidden_states = self._moe_front(hidden_states)
         else:
             router_logits = self._router_logits(hidden_states)
-        hidden_states = self._pool(hidden_states, shard, fp8_act)
+            hidden_states = self._pool(hidden_states, fp8_act=fp8_act)
 
         if shard is not None and not self.defer_reduce:
             with token_sharded_moe_output():
@@ -597,7 +677,7 @@ class MuseSparkMoE(nn.Module):
                 experts_out = shard.reduce_scatter(experts_out)
             elif self.defer_reduce:
                 experts_out = tensor_model_parallel_all_reduce(experts_out)
-        if isinstance(shard, UlyssesShard) and usp.take_prequant(hidden_states):
+        if usp.take_prequant(hidden_states) is not None:
             raise RuntimeError("The MoE experts did not take the MXFP4 input.")
         if self.moe_router.take_precomputed_routes() is not None:
             raise RuntimeError("The MoE router did not take the gathered routes.")

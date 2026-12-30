@@ -99,6 +99,73 @@ def test_decode_moe_prep_matches_the_unfused_kernels(
     torch.testing.assert_close(normed, ref_normed)
 
 
+@pytest.mark.skipif(
+    not dmoe.supports_decode_moe_prep(NUM_EXPERTS, TOP_K, mxfp4_width=HIDDEN),
+    reason="requires ROCm and AITER's MXFP4 helpers",
+)
+@pytest.mark.parametrize("num_tokens", [1, 7, 64, 256])
+@torch.inference_mode()
+def test_decode_moe_prep_on_joint_gemm_output(num_tokens: int) -> None:
+    """On strided views of one FP32 GEMM over [pooler; router bf16x3 terms], the
+    prep launch matches the routing and norm kernels and AITER's MXFP4 quant."""
+    mxfp4_quant = pytest.importorskip(
+        "aiter.ops.triton.moe.moe_op_gemm_a4w4"
+    ).mxfp4_quant
+    from vllm.models.muse_spark.amd.ops.fused_norm_expand import fused_rmsnorm_expand
+    from vllm.models.muse_spark.amd.ops.router_bf16x3 import split_fp32_to_bf16x3
+    from vllm.models.muse_spark.common.ops.fused_routing import (
+        fused_muse_spark_routing,
+    )
+
+    torch.manual_seed(num_tokens)
+    device = torch.device("cuda")
+    router_weight = torch.randn(NUM_EXPERTS, 8192, device=device) * 0.02
+    pooler_weight = (torch.randn(HIDDEN, 8192, device=device) * 0.02).bfloat16()
+    joint = torch.cat(
+        [pooler_weight, split_fp32_to_bf16x3(router_weight).flatten(0, 1)]
+    )
+    x = torch.randn(num_tokens, 8192, device=device, dtype=torch.bfloat16)
+    y = torch.mm(x, joint.T, out_dtype=torch.float32)
+    norm_weight = torch.randn(HIDDEN, device=device, dtype=torch.bfloat16) * 0.1
+    bias = torch.randn(NUM_EXPERTS, device=device) * 0.01
+    terms = y[:, HIDDEN:].unflatten(1, (-1, NUM_EXPERTS)).transpose(0, 1)
+    x_q = torch.empty((num_tokens, HIDDEN // 2), dtype=torch.uint8, device=device)
+    x_scale = torch.empty((num_tokens, HIDDEN // 32), dtype=torch.uint8, device=device)
+
+    weights, ids, normed = dmoe.decode_moe_prep(
+        terms,
+        bias,
+        TOP_K,
+        ROUTE_SCALE,
+        None,
+        DIVISION_EPS,
+        y[:, :HIDDEN],
+        norm_weight,
+        NORM_EPS,
+        1.0,
+        False,
+        out_dtype=torch.bfloat16,
+        mxfp4_out=(x_q, x_scale),
+    )
+    ref_weights, ref_ids = fused_muse_spark_routing(
+        (terms[0] + terms[1]) + terms[2],
+        bias,
+        TOP_K,
+        ROUTE_SCALE,
+        router_output_multiplier=None,
+        router_score_normalization="sigmoid",
+        router_score_division_eps=DIVISION_EPS,
+    )
+    ref_normed = fused_rmsnorm_expand(
+        y[:, :HIDDEN].bfloat16(), norm_weight, NORM_EPS, 1.0, False, 1
+    )
+    ref_q, ref_scale = mxfp4_quant(normed)
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(weights, ref_weights)
+    torch.testing.assert_close(normed, ref_normed)
+    assert torch.equal(x_q, ref_q) and torch.equal(x_scale, ref_scale)
+
+
 ROCM_GFX950_AITER = False
 if current_platform.is_rocm():
     from vllm._aiter_ops import is_aiter_found_and_supported

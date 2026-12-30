@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -149,7 +151,11 @@ def aiter_triton_kernel_w4a4_moe_forward(
     input_ids: torch.Tensor | None = None,
     hash_indices_table: torch.Tensor | None = None,
     preshuffle_weights: bool = False,
+    x_mxfp4: tuple[torch.Tensor, torch.Tensor] | None = None,
+    gemm1_n_expts_act: int | None = None,
 ):
+    """`x_mxfp4`: `hidden_states` already in MXFP4 (uint8 rows, E8M0 scales);
+    `gemm1_n_expts_act`: see `_aiter_w4a4_gemms`."""
     assert quant_config is not None and rocm_aiter_ops.is_enabled()
 
     from aiter.ops.triton.moe.moe_op_gemm_a4w4 import mxfp4_quant
@@ -226,7 +232,7 @@ def aiter_triton_kernel_w4a4_moe_forward(
             gating_output, topk, sm_first=not renormalize
         )
 
-    x_q, x_scale = mxfp4_quant(hidden_states.to(torch.bfloat16))
+    x_q, x_scale = x_mxfp4 or mxfp4_quant(hidden_states.to(torch.bfloat16))
     return _aiter_w4a4_gemms(
         x_q,
         x_scale,
@@ -241,6 +247,7 @@ def aiter_triton_kernel_w4a4_moe_forward(
         apply_router_weight_on_input,
         unpadded_N_w1,
         preshuffle_weights,
+        gemm1_n_expts_act,
     )
 
 
@@ -258,11 +265,13 @@ def _aiter_w4a4_gemms(
     apply_router_weight_on_input: bool,
     unpadded_N_w1,
     preshuffle_weights: bool,
+    gemm1_n_expts_act: int | None = None,
 ) -> torch.Tensor:
     """GEMM1 + activation + GEMM2 on MXFP4 activations, given AITER routing.
 
     `gate_valid` (from `ep_sort_routing`) makes GEMM2's top-k reduce skip
-    gate slots owned by other EP ranks.
+    gate slots owned by other EP ranks. GEMM1 reads `x_q` row
+    `gather_idx // gemm1_n_expts_act` (default: `routing_data.n_expts_act`).
     """
     from aiter.ops.triton.moe.moe_op_gemm_a4w4 import moe_gemm_a4w4, mxfp4_quant
 
@@ -319,7 +328,11 @@ def _aiter_w4a4_gemms(
         x_scale,
         w1_scale,
         bias=quant_config.w1_bias,
-        routing_data=routing_data,
+        routing_data=(
+            routing_data
+            if gemm1_n_expts_act is None
+            else replace(routing_data, n_expts_act=gemm1_n_expts_act)
+        ),
         gather_indx=gather_idx,
         gammas=gammas if apply_router_weight_on_input else None,
         preshuffle_weights=preshuffle_weights,

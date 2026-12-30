@@ -31,7 +31,12 @@ def _decode_moe_prep_kernel(
     x_ptr,
     nw_ptr,
     y_ptr,
+    xq_ptr,
+    xs_ptr,
     M,
+    stride_part_split,
+    stride_part_row,
+    stride_x_row,
     eps,
     gain_center,
     router_output_multiplier,
@@ -48,15 +53,19 @@ def _decode_moe_prep_kernel(
     BLOCK_D: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     INPUT_SCALE: tl.constexpr,
+    MXFP4: tl.constexpr,
 ):
-    """Programs [0, M): RMSNorm of one row. Programs >= M: routing of ROUTE_ROWS
-    tokens each, one warp per token so the top-k reductions stay in a warp."""
+    """Programs [0, M): RMSNorm of one row (and its MXFP4 row). Programs >= M:
+    routing of ROUTE_ROWS tokens each, one warp per token so the top-k reductions
+    stay in a warp."""
     pid = tl.program_id(0)
     if pid < M:
         t = pid
         d = tl.arange(0, BLOCK_D)
         dm = d < D
-        x = tl.load(x_ptr + t * D + d, mask=dm, other=0.0).to(tl.float32)
+        # The input rounded to the output dtype, as an unfused projection stores it.
+        x = tl.load(x_ptr + t * stride_x_row + d, mask=dm, other=0.0)
+        x = x.to(y_ptr.dtype.element_ty).to(tl.float32)
         if HAS_WEIGHT:
             w = tl.load(nw_ptr + d, mask=dm, other=0.0).to(tl.float32) + gain_center
             if INPUT_SCALE:
@@ -64,17 +73,29 @@ def _decode_moe_prep_kernel(
         y = x * tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / D) + eps)
         if HAS_WEIGHT and not INPUT_SCALE:
             y = y * w
-        tl.store(y_ptr + t * D + d, y.to(y_ptr.dtype.element_ty), mask=dm)
+        y = y.to(y_ptr.dtype.element_ty)
+        tl.store(y_ptr + t * D + d, y, mask=dm)
+        if MXFP4:
+            # AITER's "even" MXFP4 of the stored row (BLOCK_D == D).
+            fp4, e8m0 = _mxfp4_quant_op(
+                tl.reshape(y.to(tl.float32), [1, D]), D, 1, 32, SCALING_MODE=0
+            )
+            dq = tl.arange(0, D // 2)
+            tl.store(xq_ptr + t * (D // 2) + dq, tl.reshape(fp4, [D // 2]))
+            ds = tl.arange(0, D // 32)
+            tl.store(xs_ptr + t * (D // 32) + ds, tl.reshape(e8m0, [D // 32]))
     else:
         rows = (pid - M) * ROUTE_ROWS + tl.arange(0, ROUTE_ROWS)
         row_mask = rows < M
         expert_offs = tl.arange(0, N)
-        offs = rows[:, None] * N + expert_offs[None, :]
-        # router logits: the split-K partials, summed in split order
+        offs = rows[:, None] * stride_part_row + expert_offs[None, :]
+        # router logits: the partials (split-K or bf16x3 terms), summed in split order
         gating_scores = tl.load(part_ptr + offs, mask=row_mask[:, None], other=0.0)
         for s in tl.static_range(1, SPLITS):
             gating_scores += tl.load(
-                part_ptr + s * M * N + offs, mask=row_mask[:, None], other=0.0
+                part_ptr + s * stride_part_split + offs,
+                mask=row_mask[:, None],
+                other=0.0,
             )
         # sigmoid scores; the expert bias steers the selection only
         if HAS_MULTIPLIER:
@@ -109,7 +130,14 @@ def _decode_moe_prep_kernel(
         tl.store(topk_weights_ptr + out_offs, weights, mask=out_mask)
 
 
-def supports_decode_moe_prep(num_experts: int, top_k: int) -> bool:
+def supports_decode_moe_prep(
+    num_experts: int, top_k: int, mxfp4_width: int | None = None
+) -> bool:
+    """`mxfp4_width`: the width of the normed rows when they are also quantized."""
+    if mxfp4_width is not None and not (
+        _mxfp4_quant_op is not None and mxfp4_width >= 32 and _is_pow2(mxfp4_width)
+    ):
+        return False
     return num_experts >= 8 and num_experts & (num_experts - 1) == 0 and 0 < top_k <= 16
 
 
@@ -125,25 +153,38 @@ def decode_moe_prep(
     norm_eps: float,
     gain_center: float,
     input_scale: bool,
+    out_dtype: torch.dtype | None = None,
+    mxfp4_out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Router split-K reduce, sigmoid top-k routing (`MuseSparkRouter`) and the
     pre-expert RMSNorm of `pooled` in one launch.
 
-    `router_logits` is `[T, E]` or its `[splits, T, E]` split-K partials.
+    `router_logits` is `[T, E]` or `[splits, T, E]` partials, summed in split
+    order (split-K partials, or the products of the bf16x3 weight terms).
+    `pooled` is `[T, D]`, rounded to `out_dtype` (default: its own) before the
+    norm. Both may be views with unit stride in the last dim. `mxfp4_out`
+    (uint8 `[T, D / 2]` and `[T, D / 32]`) also receives the normed rows in
+    AITER's "even" MXFP4 (`supports_decode_moe_prep(..., mxfp4_width=D)`).
     Returns `(topk_weights [T, k] fp32, topk_ids [T, k] int32, normed [T, D])`.
     """
     if router_logits.dim() == 2:
         router_logits = router_logits.unsqueeze(0)
     splits, T, E = router_logits.shape
-    assert router_logits.dtype == torch.float32 and router_logits.is_contiguous()
-    assert pooled.dim() == 2 and pooled.is_contiguous() and pooled.shape[0] == T
+    assert router_logits.dtype == torch.float32 and router_logits.stride(-1) == 1
+    assert pooled.dim() == 2 and pooled.stride(-1) == 1 and pooled.shape[0] == T
     D = pooled.shape[1]
     dev = pooled.device
     bias = expert_bias if expert_bias.dtype == torch.float32 else expert_bias.float()
     assert bias.is_contiguous() and bias.shape[0] == E
     topk_weights = torch.empty((T, top_k), dtype=torch.float32, device=dev)
     topk_ids = torch.empty((T, top_k), dtype=torch.int32, device=dev)
-    normed = torch.empty_like(pooled)
+    normed = torch.empty((T, D), dtype=out_dtype or pooled.dtype, device=dev)
+    if mxfp4_out is not None:
+        xq, xs = mxfp4_out
+        assert supports_decode_moe_prep(E, top_k, mxfp4_width=D)
+        assert xq.dtype == xs.dtype == torch.uint8
+        assert xq.is_contiguous() and xs.is_contiguous()
+        assert xq.shape == (T, D // 2) and xs.shape == (T, D // 32)
     if T == 0:
         return topk_weights, topk_ids, normed
     block_d = triton.next_power_of_2(D)
@@ -156,7 +197,11 @@ def decode_moe_prep(
         pooled,
         norm_weight if norm_weight is not None else pooled,
         normed,
+        *(mxfp4_out or (normed, normed)),
         T,
+        router_logits.stride(0),
+        router_logits.stride(1),
+        pooled.stride(0),
         norm_eps,
         gain_center,
         router_output_multiplier if router_output_multiplier is not None else 1.0,
@@ -173,6 +218,7 @@ def decode_moe_prep(
         BLOCK_D=block_d,
         HAS_WEIGHT=norm_weight is not None,
         INPUT_SCALE=input_scale and norm_weight is not None,
+        MXFP4=mxfp4_out is not None,
         num_warps=num_warps,
     )
     return topk_weights, topk_ids, normed
